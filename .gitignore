@@ -33,3 +33,8 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# Local SDK packaging output
+dist/
+*.idsig
+!downloads/*.apk
