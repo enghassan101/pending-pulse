@@ -6,7 +6,13 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
+import android.view.WindowInsetsController;
 import android.net.Uri;
 import android.webkit.*;
 import android.view.WindowInsets;
@@ -22,6 +28,7 @@ public final class MainActivity extends Activity {
     private WebView ui;
     private SQLiteDatabase db;
     private String exportText;
+    private int safeTop = 24, safeBottom = 0, keyboard = 0;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -29,10 +36,34 @@ public final class MainActivity extends Activity {
         db.execSQL("CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
         ui = new WebView(this);
         ui.setBackgroundColor(0xff101011);
+        getWindow().getDecorView().setBackgroundColor(0xff0f0f10);
+        // Draw edge to edge on every Android version. A WebView ignores its own padding, so the
+        // page receives the status and navigation bar sizes as CSS variables and pads itself.
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) c.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
         ui.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
-            return insets.consumeSystemWindowInsets();
+            float d = getResources().getDisplayMetrics().density;
+            int top, bottom;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                top = bars.top; bottom = bars.bottom;
+                keyboard = Math.round(Math.max(0, insets.getInsets(WindowInsets.Type.ime()).bottom - bottom) / d);
+            } else {
+                top = insets.getSystemWindowInsetTop(); bottom = insets.getSystemWindowInsetBottom();
+            }
+            safeTop = Math.round(top / d);
+            safeBottom = Math.round(bottom / d);
+            pushInsets();
+            return insets;
         });
         ui.getSettings().setJavaScriptEnabled(true);
         ui.getSettings().setAllowFileAccess(false);
@@ -40,12 +71,14 @@ public final class MainActivity extends Activity {
         ui.setWebChromeClient(new WebChromeClient());
         ui.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest r) { return true; }
+            @Override public void onPageFinished(WebView view, String url) { pushInsets(); }
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest r) {
                 Uri url = r.getUrl();
                 String path = url.getPath();
                 if (HOST.equals(url.getHost()) && "https".equals(url.getScheme()) && path != null &&
-                    path.matches("/(index.html|style.css|app.js|ledger.js|icons.js)")) {
-                    String mime = path.endsWith(".js") ? "application/javascript" : path.endsWith(".css") ? "text/css" : "text/html";
+                    path.matches("/(index.html|style.css|app.js|ledger.js|icons.js|fonts/[a-z0-9-]+\\.woff2)")) {
+                    String mime = path.endsWith(".js") ? "application/javascript" : path.endsWith(".css") ? "text/css"
+                        : path.endsWith(".woff2") ? "font/woff2" : "text/html";
                     try { return new WebResourceResponse(mime, "UTF-8", getAssets().open(path.substring(1))); }
                     catch (IOException ignored) { }
                 }
@@ -55,6 +88,12 @@ public final class MainActivity extends Activity {
         ui.addJavascriptInterface(new Bridge(), "Device");
         setContentView(ui);
         ui.loadUrl("https://" + HOST + "/index.html");
+    }
+    private void pushInsets() {
+        if (ui == null) return;
+        ui.evaluateJavascript("document.documentElement.style.setProperty('--safe-t','" + safeTop + "px');"
+            + "document.documentElement.style.setProperty('--safe-b','" + safeBottom + "px');"
+            + "document.documentElement.style.setProperty('--kb','" + keyboard + "px');", null);
     }
     public final class Bridge {
         @JavascriptInterface public void explain(String summary) {
@@ -69,6 +108,12 @@ public final class MainActivity extends Activity {
             ContentValues row = new ContentValues();
             row.put("id",1); row.put("body",body);
             return db.replace("ledger",null,row) != -1;
+        }
+        @JavascriptInterface public void reminders(boolean enabled, String time) {
+            Reminders.schedule(MainActivity.this, enabled, time);
+            if (enabled && Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                runOnUiThread(() -> requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 12));
         }
         @JavascriptInterface public double rate(double oldRate,double observed) { return updateRate(oldRate,observed); }
         @JavascriptInterface public void share(String text) {
