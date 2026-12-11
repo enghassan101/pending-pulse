@@ -114,6 +114,134 @@ function forecast(s, today, blend = (old, n) => old + 0.25 * (n - old)) {
     count,
   };
 }
+const between = (a, b) => Math.round((day(b) - day(a)) / 86400000);
+const oldest = (s) =>
+  s.entries.reduce((v, e) => (e.date < v ? e.date : v), s.created);
+function monthCompare(s, today) {
+  const first = today.slice(0, 7) + "-01";
+  const prevFirst = offset(first, -1).slice(0, 7) + "-01";
+  const prevLength = day(monthEnd(prevFirst)).getDate();
+  const prevTo =
+    prevFirst.slice(0, 8) +
+    String(Math.min(day(today).getDate(), prevLength)).padStart(2, "0");
+  return {
+    now: sum(range(s.entries, first, today).map(net)),
+    prev: sum(range(s.entries, prevFirst, prevTo).map(net)),
+    hasPrev: oldest(s) <= prevTo,
+  };
+}
+function weekPace(s, today, first) {
+  const start = weekStart(today, first),
+    span = between(start, today),
+    old = oldest(s),
+    weeks = [];
+  for (let k = 1; k <= 4; k++) {
+    const a = offset(start, -7 * k);
+    if (a >= old) weeks.push([a, offset(a, span)]);
+  }
+  return categories.map((category) => {
+    const pick = (list) =>
+      sum(list.filter((e) => e.category === category && !e.bill).map(net));
+    return {
+      category,
+      now: pick(range(s.entries, start, today)),
+      avg: weeks.length
+        ? Math.round(
+            sum(weeks.map(([a, b]) => pick(range(s.entries, a, b)))) /
+              weeks.length,
+          )
+        : null,
+    };
+  });
+}
+function billsDue(s, today, days = 7) {
+  const next = offset(monthEnd(today), 1),
+    last = offset(today, days);
+  return [...pendingBills(s, today), ...pendingBills(s, next)].filter(
+    (b) => b.date <= last,
+  );
+}
+function categoryMonth(s, today) {
+  const first = today.slice(0, 7) + "-01",
+    elapsed = day(today).getDate(),
+    length = day(monthEnd(today)).getDate(),
+    month = range(s.entries, first, today),
+    unpaid = sum(pendingBills(s, today).map((b) => b.amount));
+  return categories.map((category) => {
+    const list = month.filter((e) => e.category === category),
+      flat = sum(list.filter((e) => e.bill || e.once).map(net)),
+      everyday = sum(list.filter((e) => !e.bill && !e.once).map(net));
+    return {
+      category,
+      spent: sum(list.map(net)),
+      count: list.length,
+      limit: s.limits[category] || 0,
+      projected: Math.max(
+        0,
+        Math.round(
+          flat +
+            (everyday * length) / elapsed +
+            (category === "Bills" ? unpaid : 0),
+        ),
+      ),
+    };
+  });
+}
+function rebalance(s, today) {
+  if (day(today).getDate() < 3) return null;
+  const rows = categoryMonth(s, today).filter((r) => r.limit > 0);
+  const slackOf = (r) =>
+    Math.min(r.limit - r.projected, r.limit - Math.max(0, r.spent));
+  const sources = rows
+    .filter((r) => slackOf(r) >= 100)
+    .sort((a, b) => slackOf(b) - slackOf(a));
+  const over = rows
+    .filter((r) => r.projected > r.limit)
+    .sort((a, b) => b.projected - b.limit - (a.projected - a.limit))[0];
+  const source = sources.find((r) => !over || r.category !== over.category);
+  if (!source) return null;
+  const slack = Math.floor(slackOf(source) / 100) * 100;
+  if (over) {
+    const gap = over.projected - over.limit;
+    const amount = Math.min(slack, Math.ceil(gap / 100) * 100);
+    return {
+      from: source.category,
+      to: over.category,
+      amount,
+      pace: Math.round((gap / over.limit) * 100),
+      over,
+      source,
+    };
+  }
+  const goal = s.goals.find((g) => g.saved < g.target);
+  if (!goal || slackOf(source) < source.limit * 0.1) return null;
+  const amount =
+    Math.floor(Math.min(slack / 2, goal.target - goal.saved) / 100) * 100;
+  return amount > 0
+    ? {
+        from: source.category,
+        to: "goal:" + goal.id,
+        goal,
+        amount,
+        pace: -Math.round((slackOf(source) / source.limit) * 100),
+        source,
+      }
+    : null;
+}
+function applyMove(s, m) {
+  const goal = m.to.startsWith("goal:")
+    ? s.goals.find((g) => "goal:" + g.id === m.to)
+    : null;
+  if (m.to.startsWith("goal:") && !goal) throw Error("Choose a goal.");
+  if (m.from === m.to || !(m.amount > 0) || m.amount > (s.limits[m.from] || 0))
+    throw Error(
+      "Choose different categories and an amount within the source limit.",
+    );
+  s.limits[m.from] -= m.amount;
+  if (goal) goal.saved += m.amount;
+  else s.limits[m.to] = (s.limits[m.to] || 0) + m.amount;
+  s.moves.push({ date: m.date, from: m.from, to: m.to, amount: m.amount });
+}
 function suggestCategory(entries, merchant) {
   const words = (s) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
   const query = words(merchant),
@@ -194,8 +322,13 @@ function validate(s) {
         validDate(m.date) &&
         amount(m.amount) &&
         categories.includes(m.from) &&
-        categories.includes(m.to),
-    )
+        (categories.includes(m.to) || /^goal:[\w-]+$/.test(m.to)),
+    ) &&
+    (s.reminders === undefined ||
+      (typeof s.reminders === "object" &&
+        typeof s.reminders.bills === "boolean" &&
+        typeof s.reminders.daily === "boolean" &&
+        /^([01]\d|2[0-3]):[0-5]\d$/.test(s.reminders.time)))
   );
 }
 if (typeof module !== "undefined")
@@ -211,4 +344,10 @@ if (typeof module !== "undefined")
     forecast,
     suggestCategory,
     validate,
+    monthCompare,
+    weekPace,
+    billsDue,
+    categoryMonth,
+    rebalance,
+    applyMove,
   };

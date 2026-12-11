@@ -79,3 +79,74 @@ test("merchant learning and backup validation", () => {
   s.entries.push(s.entries[0]);
   assert.equal(validate(s), false);
 });
+const L = require("../web/ledger");
+test("month comparison uses the same elapsed days of the previous month", () => {
+  const s = initial("2026-01-01");
+  s.entries.push(lunch("2026-01-10", { amount: 5000 }));
+  s.entries.push(lunch("2026-01-20", { amount: 9000 }));
+  s.entries.push(lunch("2026-02-05", { amount: 2000 }));
+  const m = L.monthCompare(s, "2026-02-12");
+  assert.deepEqual(m, { now: 2000, prev: 5000, hasPrev: true });
+  assert.equal(L.monthCompare(s, "2026-03-31").prev, 2000);
+});
+test("week pace compares with the average of earlier weeks", () => {
+  const s = initial("2026-04-01");
+  for (const d of ["2026-04-06", "2026-04-13", "2026-04-20", "2026-04-27"])
+    s.entries.push(lunch(d, { amount: 1000 }));
+  s.entries.push(lunch("2026-05-04", { amount: 1500 }));
+  const food = L.weekPace(s, "2026-05-04", 1)[0];
+  assert.deepEqual(food, { category: "Food & dining", now: 1500, avg: 1000 });
+});
+test("rebalance moves slack to the category projected over its limit", () => {
+  const s = initial("2026-06-01");
+  s.limits = { "Food & dining": 30000, Shopping: 50000 };
+  s.entries.push(lunch("2026-06-01", { amount: 10000 }));
+  s.entries.push(lunch("2026-06-02", { amount: 10000 }));
+  const r = L.rebalance(s, "2026-06-10");
+  // Food projects 20000 * 30 / 10 = 60000, 30000 over; Shopping has 50000 slack.
+  assert.equal(r.from, "Shopping");
+  assert.equal(r.to, "Food & dining");
+  assert.equal(r.amount, 30000);
+  L.applyMove(s, { ...r, date: "2026-06-10" });
+  assert.equal(s.limits.Shopping, 20000);
+  assert.equal(s.limits["Food & dining"], 60000);
+  assert.equal(validate(s), true);
+  assert.throws(() =>
+    L.applyMove(s, {
+      from: "Shopping",
+      to: "Shopping",
+      amount: 1,
+      date: "2026-06-10",
+    }),
+  );
+});
+test("unused budget can be moved to a savings goal", () => {
+  const s = initial("2026-06-01");
+  s.limits = { Shopping: 50000 };
+  s.goals.push({ id: "trip", name: "Trip", target: 100000, saved: 0 });
+  const r = L.rebalance(s, "2026-06-10");
+  assert.equal(r.to, "goal:trip");
+  assert.equal(r.amount, 25000);
+  L.applyMove(s, { ...r, date: "2026-06-10" });
+  assert.equal(s.goals[0].saved, 25000);
+  assert.equal(validate(s), true);
+});
+test("bills due soon include next month's early bills", () => {
+  const s = initial("2026-01-01");
+  s.bills.push({
+    id: "net",
+    name: "Internet",
+    amount: 4500,
+    start: "2026-01-01",
+    due: 2,
+    skipped: [],
+  });
+  assert.equal(L.billsDue(s, "2026-01-29").length, 2, "January is overdue");
+  s.entries.push(
+    lunch("2026-01-02", { bill: "net", period: "2026-01", category: "Bills" }),
+  );
+  assert.deepEqual(
+    L.billsDue(s, "2026-01-29").map((b) => b.date),
+    ["2026-02-02"],
+  );
+});
